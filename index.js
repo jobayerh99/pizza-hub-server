@@ -5,6 +5,8 @@ import { closeMongoClient, connectToMongoDB } from './db.js';
 import { requireAuth } from './middleware/auth.js';
 import menuRouter, { ensureMenuIndexes } from './routes/menu.js';
 import orderRouter, { ensureOrderIndexes } from './routes/orders.js';
+import subscriptionRouter, { ensureTransactionIndexes, stripeWebhookHandler } from './routes/subscriptions.js';
+import adminRouter from './routes/admin.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -38,6 +40,10 @@ app.use(
         allowedHeaders: ['Authorization', 'Content-Type'],
     })
 );
+// Stripe webhook FIRST, with the raw body it needs for signature
+// verification — before the global JSON parser can consume/transform it.
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), stripeWebhookHandler);
+
 app.use(express.json());
 
 app.get('/', (req, res) => {
@@ -60,6 +66,10 @@ app.use(menuRouter);
 
 // Phase 4: customer/vendor order APIs + dashboard order statistics.
 app.use(orderRouter);
+
+// Phase 5: vendor Premium subscription APIs + admin dashboard APIs.
+app.use(subscriptionRouter);
+app.use(adminRouter);
 
 // eslint-disable-next-line no-unused-vars -- Express error-handling signature
 app.use((err, req, res, next) => {
@@ -106,6 +116,7 @@ async function start() {
         await connectToMongoDB();
         await ensureMenuIndexes();
         await ensureOrderIndexes();
+        await ensureTransactionIndexes();
         server = app.listen(port, () => {
             console.log(`PizzaHub server listening on port ${port}`);
         });

@@ -99,6 +99,23 @@ export async function requireAuth(req, res, next) {
             return res.status(403).json({ success: false, error: 'Account is blocked' });
         }
 
+        // Persisted expiry transition: an expired Premium entitlement is
+        // written back as Free exactly once (subsequent reads see 'free').
+        if (
+            userDoc.subscriptionPlan === 'premium' &&
+            userDoc.subscriptionExpiresAt &&
+            new Date(userDoc.subscriptionExpiresAt).getTime() <= Date.now()
+        ) {
+            userDoc.subscriptionPlan = 'free';
+            getDb()
+                .collection(userCollection)
+                .updateOne(
+                    { _id: userDoc._id },
+                    { $set: { subscriptionPlan: 'free', premiumExpiredAt: new Date() } }
+                )
+                .catch(() => {});
+        }
+
         const user = toSafeUser(userDoc);
         if (!VALID_ROLES.has(user.role)) {
             return res.status(403).json({ success: false, error: 'Forbidden' });
