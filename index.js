@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import { closeMongoClient, connectToMongoDB } from './db.js';
+import { requireAuth } from './middleware/auth.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -44,6 +45,13 @@ app.get('/', (req, res) => {
 // NOTE: The former anonymous GET /users dump was removed in Phase 1.
 // User listing is an Admin-only feature and will be added only after
 // JWT + role authorization exist (Phase 2+). No public replacement.
+
+// Phase 2: minimal authenticated identity endpoint. Identity comes only
+// from the verified JWT subject + MongoDB lookup (see middleware/auth.js);
+// no user id is ever accepted from the request.
+app.get('/auth/me', requireAuth, (req, res) => {
+    res.json({ success: true, data: { user: req.auth.user } });
+});
 
 // eslint-disable-next-line no-unused-vars -- Express error-handling signature
 app.use((err, req, res, next) => {
