@@ -1,42 +1,100 @@
-import express from 'express'
-import cors from 'cors'
-import 'dotenv/config'
-import { MongoClient } from 'mongodb';
-
+import express from 'express';
+import cors from 'cors';
+import 'dotenv/config';
+import { closeMongoClient, connectToMongoDB } from './db.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
 
-// middlewars
-app.use(express.json())
-app.use(cors)
+// Configurable CORS allowlist. Existing deployments may set CLIENT_URL;
+// FRONTEND_URL is accepted as an equivalent alias. Comma-separated values
+// are supported. Localhost defaults keep local development working without
+// opening production to arbitrary origins. Authentication to Express uses
+// Bearer JWTs (later phase), so cookies/credentials are not enabled.
+const configuredOrigins = [process.env.CLIENT_URL, process.env.FRONTEND_URL]
+    .filter(Boolean)
+    .flatMap((value) => value.split(',').map((origin) => origin.trim()).filter(Boolean));
+const allowedOrigins = new Set([
+    ...configuredOrigins,
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+]);
 
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@cluster0.7djuifb.mongodb.net/`);
-
-export async function connectToMongoDB() {
-    try {
-        await client.connect();
-        console.log("You successfully connected to MongoDB!");
-        return client;
-    } catch (err) {
-        console.dir(err);
-    }
-}
-
-const connectedClient = await connectToMongoDB();
-const database = connectedClient.db('pizza-hub-db')
-const users = database.collection('user')
+app.use(
+    cors({
+        origin(origin, callback) {
+            // Non-browser clients (curl, health checks) send no Origin.
+            if (!origin || allowedOrigins.has(origin)) {
+                callback(null, true);
+            } else {
+                callback(new Error('Not allowed by CORS'));
+            }
+        },
+        credentials: false,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Authorization', 'Content-Type'],
+    })
+);
+app.use(express.json());
 
 app.get('/', (req, res) => {
     res.send('Hello World!');
 });
 
-app.get('/users', async (req, res) => {
-    const cursor = users.find({});
-    const result = await cursor.toArray();
-    res.send(result)
-})
+// NOTE: The former anonymous GET /users dump was removed in Phase 1.
+// User listing is an Admin-only feature and will be added only after
+// JWT + role authorization exist (Phase 2+). No public replacement.
 
-app.listen(port, () => {
-    console.log(`Example app listening on port ${port}`);
+// eslint-disable-next-line no-unused-vars -- Express error-handling signature
+app.use((err, req, res, next) => {
+    if (err.message === 'Not allowed by CORS') {
+        return res.status(403).json({ error: 'Origin not allowed by CORS' });
+    }
+    console.error(err);
+    return res.status(500).json({ error: 'Internal server error' });
 });
+
+let server = null;
+let shuttingDown = false;
+
+async function shutdown(signal) {
+    if (shuttingDown) {
+        return;
+    }
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down gracefully...`);
+
+    const forceExit = setTimeout(() => process.exit(1), 10000);
+    forceExit.unref();
+
+    try {
+        if (server) {
+            await new Promise((resolve) => server.close(resolve));
+        }
+        await closeMongoClient();
+        clearTimeout(forceExit);
+        process.exit(0);
+    } catch (err) {
+        console.error('Error during shutdown:', err.message);
+        process.exit(1);
+    }
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+async function start() {
+    try {
+        // Connect before accepting traffic; never start with an
+        // undefined/uninitialized database object.
+        await connectToMongoDB();
+        server = app.listen(port, () => {
+            console.log(`PizzaHub server listening on port ${port}`);
+        });
+    } catch (err) {
+        console.error(`Failed to start PizzaHub server: ${err.message}`);
+        process.exit(1);
+    }
+}
+
+start();
