@@ -3,6 +3,7 @@ import cors from 'cors';
 import 'dotenv/config';
 import { closeMongoClient, connectToMongoDB } from './db.js';
 import { requireAuth } from './middleware/auth.js';
+import menuRouter, { ensureMenuIndexes } from './routes/menu.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -53,6 +54,9 @@ app.get('/auth/me', requireAuth, (req, res) => {
     res.json({ success: true, data: { user: req.auth.user } });
 });
 
+// Phase 3: menu APIs (public browse/featured, vendor CRUD, admin approval).
+app.use(menuRouter);
+
 // eslint-disable-next-line no-unused-vars -- Express error-handling signature
 app.use((err, req, res, next) => {
     if (err.message === 'Not allowed by CORS') {
@@ -96,6 +100,7 @@ async function start() {
         // Connect before accepting traffic; never start with an
         // undefined/uninitialized database object.
         await connectToMongoDB();
+        await ensureMenuIndexes();
         server = app.listen(port, () => {
             console.log(`PizzaHub server listening on port ${port}`);
         });
