@@ -54,6 +54,7 @@ function serializeUser(doc) {
 
 router.get('/admin/dashboard/stats', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const users = userCollection();
         const items = getDb().collection('menuItems');
         const transactions = getDb().collection('transactions');
@@ -94,6 +95,7 @@ router.get('/admin/dashboard/stats', ...adminOnly, async (req, res, next) => {
 
 router.get('/admin/users', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const { page, limit, skip } = parsePagination(req.query);
         const filter = {};
         if (req.query.role) {
@@ -125,6 +127,7 @@ router.get('/admin/users', ...adminOnly, async (req, res, next) => {
 
 router.get('/admin/users/:id', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         if (!ObjectId.isValid(req.params.id)) throw new AdminError(404, 'User not found.');
         const doc = await userCollection().findOne(
             { _id: new ObjectId(req.params.id) },
@@ -141,6 +144,7 @@ router.get('/admin/users/:id', ...adminOnly, async (req, res, next) => {
 // middleware, which denies blocked users on every protected API).
 router.patch('/admin/users/:id/block', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         if (typeof req.body?.isBlocked !== 'boolean') {
             throw new AdminError(400, 'isBlocked must be a boolean.');
         }
@@ -207,6 +211,7 @@ async function attachVendors(txnsList) {
 
 router.get('/admin/transactions', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const { page, limit, skip } = parsePagination(req.query);
         const filter = {};
         if (req.query.status) {
@@ -246,6 +251,7 @@ router.get('/admin/transactions', ...adminOnly, async (req, res, next) => {
 
 router.get('/admin/transactions/:id', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         if (!ObjectId.isValid(req.params.id)) throw new AdminError(404, 'Transaction not found.');
         const doc = await getDb().collection('transactions').findOne({ _id: new ObjectId(req.params.id) });
         if (!doc) throw new AdminError(404, 'Transaction not found.');

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { ObjectId } from 'mongodb';
-import { getDb, getMongoClient } from '../db.js';
+import { connectToMongoDB, getDb, getMongoClient } from '../db.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { isPremiumActive } from '../lib/stripe.js';
 
@@ -23,6 +23,7 @@ export const MENU_CATEGORIES = [
 ];
 
 const FREE_ACTIVE_LIMIT = 3;
+const FEATURED_LIMIT = 8;
 const MAX_IMAGES = 5;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -98,6 +99,8 @@ function serializeItem(item, vendor = null) {
         images: item.images ?? [],
         status: item.status,
         isAvailable: item.isAvailable === true,
+        isFeatured: item.isFeatured === true,
+        featuredAt: item.featuredAt ?? null,
         createdAt: item.createdAt ?? null,
         updatedAt: item.updatedAt ?? null,
         approvedAt: item.approvedAt ?? null,
@@ -344,6 +347,7 @@ export async function uploadToImgBB(files) {
 
 router.get('/menu/featured', async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const limitRaw = Number.parseInt(req.query.limit ?? '6', 10);
         if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 50) {
             throw new MenuError(400, 'Invalid limit parameter (1-50).');
@@ -352,7 +356,7 @@ router.get('/menu/featured', async (req, res, next) => {
         const items = await getDb()
             .collection('menuItems')
             .aggregate([
-                { $match: { status: 'approved', isAvailable: true } },
+                { $match: { status: 'approved', isAvailable: true, isFeatured: true } },
                 {
                     $lookup: {
                         from: userCollection,
@@ -368,17 +372,14 @@ router.get('/menu/featured', async (req, res, next) => {
                             $and: [
                                 { $eq: ['$vendorDoc.subscriptionPlan', 'premium'] },
                                 {
-                                    $or: [
-                                        { $eq: [{ $ifNull: ['$vendorDoc.subscriptionExpiresAt', null] }, null] },
-                                        { $gt: ['$vendorDoc.subscriptionExpiresAt', '$$NOW'] },
-                                    ],
+                                    $gt: ['$vendorDoc.subscriptionExpiresAt', '$$NOW'],
                                 },
                             ],
                         },
                     },
                 },
-                { $sort: { isPremiumVendor: -1, createdAt: -1 } },
-                { $limit: limitRaw },
+                { $sort: { isPremiumVendor: -1, featuredAt: -1, createdAt: -1 } },
+                { $limit: Math.min(limitRaw, FEATURED_LIMIT) },
             ])
             .toArray();
         const data = items.map((item) => {
@@ -395,6 +396,7 @@ router.get('/menu/featured', async (req, res, next) => {
 
 router.get('/menu', async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const filter = buildPublicFilter(req.query);
         const sort = parseSort(req.query);
         const { page, limit, skip } = parsePagination(req.query);
@@ -417,6 +419,7 @@ router.get('/menu', async (req, res, next) => {
 
 router.get('/menu/:id', requireAuth, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         if (!ObjectId.isValid(req.params.id)) {
             return res.status(404).json({ success: false, error: 'Menu item not found.' });
         }
@@ -452,6 +455,7 @@ const vendorOnly = [requireAuth, requireRole('vendor')];
 // file validation as menu creation.
 router.post('/vendor/menu-items/images', ...vendorOnly, upload.array('images'), async (req, res, next) => {
     try {
+        await connectToMongoDB()
         validateFiles(req.files);
         const urls = await uploadToImgBB(req.files);
         res.status(201).json({ success: true, data: { urls } });
@@ -487,6 +491,7 @@ function parseRestoredImageUrls(body) {
 
 router.post('/vendor/menu-items', ...vendorOnly, upload.array('images'), async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const fields = validateItemFields(req.body ?? {});
         // Free-limit gate at SUBMISSION time (before any ImgBB upload):
         // counts only active/approved+available items — pending drafts do
@@ -532,6 +537,7 @@ router.post('/vendor/menu-items', ...vendorOnly, upload.array('images'), async (
 
 router.get('/vendor/menu-items', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const { page, limit, skip } = parsePagination({ ...req.query, limit: req.query.limit ?? '50' });
         const filter = { vendorId: toObjectId(req.auth.userId) };
         if (req.query.status) {
@@ -562,6 +568,7 @@ router.get('/vendor/menu-items', ...vendorOnly, async (req, res, next) => {
 
 router.get('/vendor/menu-items/:id', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const item = await findOwnItem(req, res);
         if (!item) return;
         const [serialized] = await attachVendors([item]);
@@ -573,6 +580,7 @@ router.get('/vendor/menu-items/:id', ...vendorOnly, async (req, res, next) => {
 
 router.put('/vendor/menu-items/:id', ...vendorOnly, upload.array('images'), async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const item = await findOwnItem(req, res);
         if (!item) return;
 
@@ -611,6 +619,7 @@ router.put('/vendor/menu-items/:id', ...vendorOnly, upload.array('images'), asyn
 
 router.patch('/vendor/menu-items/:id/availability', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const item = await findOwnItem(req, res);
         if (!item) return;
         if (typeof req.body?.isAvailable !== 'boolean') {
@@ -643,6 +652,7 @@ router.patch('/vendor/menu-items/:id/availability', ...vendorOnly, async (req, r
 
 router.delete('/vendor/menu-items/:id', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const item = await findOwnItem(req, res);
         if (!item) return;
         await getDb().collection('menuItems').deleteOne({ _id: item._id });
@@ -658,6 +668,7 @@ const adminOnly = [requireAuth, requireRole('admin')];
 
 router.get('/admin/menu-items', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const { page, limit, skip } = parsePagination(req.query);
         const filter = {};
         if (req.query.status) {
@@ -699,6 +710,7 @@ router.get('/admin/menu-items', ...adminOnly, async (req, res, next) => {
 
 router.get('/admin/menu-items/:id', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const item = await getDb()
             .collection('menuItems')
             .findOne({ _id: toObjectId(req.params.id) });
@@ -712,6 +724,7 @@ router.get('/admin/menu-items/:id', ...adminOnly, async (req, res, next) => {
 
 router.post('/admin/menu-items/:id/approve', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const collection = getDb().collection('menuItems');
         const item = await collection.findOne({ _id: toObjectId(req.params.id) });
         if (!item) throw new MenuError(404, 'Menu item not found.');
@@ -739,6 +752,7 @@ router.post('/admin/menu-items/:id/approve', ...adminOnly, async (req, res, next
 
 router.post('/admin/menu-items/:id/reject', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
         const now = new Date();
         const result = await getDb()
@@ -761,6 +775,7 @@ router.post('/admin/menu-items/:id/reject', ...adminOnly, async (req, res, next)
 
 router.patch('/admin/menu-items/:id/status', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const target = req.body?.status;
         if (!['inactive', 'approved'].includes(target)) {
             throw new MenuError(400, 'Admin status change supports only "inactive" or "approved" via this endpoint. Use approve/reject for pending items.');
@@ -802,6 +817,7 @@ router.patch('/admin/menu-items/:id/status', ...adminOnly, async (req, res, next
 
 router.delete('/admin/menu-items/:id', ...adminOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const result = await getDb()
             .collection('menuItems')
             .deleteOne({ _id: toObjectId(req.params.id) });

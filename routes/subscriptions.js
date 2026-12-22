@@ -113,6 +113,7 @@ const vendorOnly = [requireAuth, requireRole('vendor')];
 
 router.get('/vendor/subscription', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const user = await syncExpiredPremium({ ...req.auth.user, _id: toObjectId(req.auth.userId) });
         const fresh = (await userCollection().findOne({ _id: toObjectId(req.auth.userId) })) ?? user;
         const latest = await latestTransaction(req.auth.userId);
@@ -124,6 +125,7 @@ router.get('/vendor/subscription', ...vendorOnly, async (req, res, next) => {
 
 router.get('/vendor/subscription/transactions', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const docs = await txns()
             .find({ vendorId: toObjectId(req.auth.userId) })
             .sort({ createdAt: -1 })
@@ -148,6 +150,7 @@ async function getConfiguredPrice() {
 
 router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const user = await userCollection().findOne({ _id: toObjectId(req.auth.userId) });
         if (!user) throw new SubError(404, 'Vendor account not found.');
         await syncExpiredPremium(user);
@@ -297,6 +300,7 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
 // through the same idempotent service as the webhook.
 router.post('/vendor/subscription/verify-checkout-session', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
         if (!/^cs_[A-Za-z0-9_]{10,120}$/.test(sessionId)) {
             return res.status(400).json({ success: false, error: 'A valid Checkout Session ID is required.', code: 'INVALID_SESSION_ID', paymentStatus: 'failed' });
@@ -371,6 +375,7 @@ router.post('/vendor/subscription/verify-checkout-session', ...vendorOnly, async
 
 router.patch('/vendor/subscription/cancel', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const user = await userCollection().findOne({ _id: toObjectId(req.auth.userId) });
         if (!user) throw new SubError(404, 'Vendor account not found.');
         await syncExpiredPremium(user);

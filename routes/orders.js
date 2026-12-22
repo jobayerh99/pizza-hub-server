@@ -215,6 +215,7 @@ const customerOnly = [requireAuth, requireRole('customer')];
 
 router.post('/orders', ...customerOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const { itemId, deliveryDate, deliveryAddress, message } = req.body ?? {};
         if (!itemId || !ObjectId.isValid(String(itemId))) {
             throw new OrderError(400, 'A valid menu item is required.');
@@ -294,6 +295,7 @@ router.post('/orders', ...customerOnly, async (req, res, next) => {
 
 router.get('/orders', ...customerOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const filter = { customerId: toObjectId(req.auth.userId) };
         const status = parseStatusFilter(req.query.status);
         if (status) filter.status = status;
@@ -306,6 +308,7 @@ router.get('/orders', ...customerOnly, async (req, res, next) => {
 
 router.get('/orders/:id', ...customerOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const order = await getDb()
             .collection('orders')
             .findOne({ _id: toObjectId(req.params.id), customerId: toObjectId(req.auth.userId) });
@@ -319,6 +322,7 @@ router.get('/orders/:id', ...customerOnly, async (req, res, next) => {
 
 router.patch('/orders/:id/cancel', ...customerOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const collection = getDb().collection('orders');
         const now = new Date();
         const result = await collection.updateOne(
@@ -351,6 +355,7 @@ router.patch('/orders/:id/cancel', ...customerOnly, async (req, res, next) => {
 
 router.get('/customer/dashboard/stats', ...customerOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const orders = getDb().collection('orders');
         const base = { customerId: toObjectId(req.auth.userId) };
         const [total, pending, accepted, rejected, cancelled] = await Promise.all([
@@ -372,6 +377,7 @@ const vendorOnly = [requireAuth, requireRole('vendor')];
 
 router.get('/vendor/orders', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const filter = { vendorId: toObjectId(req.auth.userId) };
         const status = parseStatusFilter(req.query.status);
         if (status) filter.status = status;
@@ -395,6 +401,7 @@ router.get('/vendor/orders', ...vendorOnly, async (req, res, next) => {
 
 router.get('/vendor/orders/:id', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const order = await getDb()
             .collection('orders')
             .findOne({ _id: toObjectId(req.params.id), vendorId: toObjectId(req.auth.userId) });
@@ -408,6 +415,7 @@ router.get('/vendor/orders/:id', ...vendorOnly, async (req, res, next) => {
 
 async function vendorDecision(req, res, next, targetStatus) {
     try {
+        await connectToMongoDB()
         const collection = getDb().collection('orders');
         const now = new Date();
         const update = {
@@ -451,6 +459,7 @@ router.patch('/vendor/orders/:id/reject', ...vendorOnly, (req, res, next) =>
 
 router.get('/vendor/dashboard/stats', ...vendorOnly, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const vendorId = toObjectId(req.auth.userId);
         const items = getDb().collection('menuItems');
         const orders = getDb().collection('orders');

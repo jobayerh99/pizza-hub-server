@@ -24,6 +24,7 @@ const allowedOrigins = new Set([
     ...configuredOrigins,
     'http://localhost:3000',
     'http://127.0.0.1:3000',
+    'https://pizza-hub-client-inky.vercel.app'
 ]);
 
 app.use(
@@ -129,3 +130,5 @@ async function start() {
 }
 
 start();
+
+export default app;

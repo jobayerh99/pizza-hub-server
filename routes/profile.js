@@ -41,6 +41,7 @@ function safeProfile(doc) {
 // the existing client and the Phase 6 suggested paths work.
 router.get(['/profile', '/users/me/profile'], requireAuth, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const doc = await getDb()
             .collection(process.env.AUTH_USER_COLLECTION?.trim() || 'user')
             .findOne({ _id: new ObjectId(req.auth.userId) });
@@ -53,6 +54,7 @@ router.get(['/profile', '/users/me/profile'], requireAuth, async (req, res, next
 
 router.patch(['/profile', '/users/me/profile'], requireAuth, async (req, res, next) => {
     try {
+        await connectToMongoDB()
         const body = req.body ?? {};
         for (const field of PROTECTED_FIELDS) {
             if (field in body) {
@@ -109,6 +111,7 @@ router.patch(['/profile', '/users/me/profile'], requireAuth, async (req, res, ne
 
 router.post(['/profile/image', '/users/me/profile/image'], requireAuth, upload.single('image'), async (req, res, next) => {
     try {
+        await connectToMongoDB()
         if (!req.file) {
             return res.status(400).json({ success: false, error: 'An image file is required.' });
         }
