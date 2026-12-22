@@ -41,8 +41,8 @@ export async function ensureTransactionIndexes() {
 
 // Persist the free-plan transition once an entitlement has expired.
 export async function syncExpiredPremium(user) {
-    if (user?.subscriptionPlan === 'premium' && user.subscriptionExpiresAt
-        && new Date(user.subscriptionExpiresAt).getTime() <= Date.now()) {
+    if (user?.subscriptionPlan === 'premium'
+        && (!user.subscriptionExpiresAt || new Date(user.subscriptionExpiresAt).getTime() <= Date.now())) {
         await userCollection().updateOne(
             { _id: user._id },
             { $set: { subscriptionPlan: 'free', premiumExpiredAt: new Date() } }
@@ -170,6 +170,20 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
         const stripe = getStripe();
         const frontend = getFrontendUrl();
 
+        // Optional post-payment return path (e.g. the Add Menu form the
+        // vendor was filling in). STRICT allowlist of same-origin paths —
+        // never an open redirect: anything else falls back to the default
+        // subscription page.
+        const ALLOWED_RETURN_PATHS = new Set([
+            '/vendor-dashboard/menu-items/new',
+            '/vendor-dashboard/subscription',
+            '/vendor-dashboard',
+            '/customer-dashboard',
+        ]);
+        const requestedReturnTo = typeof req.body?.returnTo === 'string' ? req.body.returnTo : '';
+        const returnTo = ALLOWED_RETURN_PATHS.has(requestedReturnTo) ? requestedReturnTo : null;
+        const withReturnTo = (path) => (returnTo ? `${path}?returnTo=${encodeURIComponent(returnTo)}` : path);
+
         // --- Concurrent-checkout reservation (Phase 6) ---
         // Claim the vendor's checkout slot atomically in MongoDB. A second
         // simultaneous request either reuses the still-open Stripe session
@@ -210,8 +224,8 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
             const checkoutParams = {
                 mode: isRecurringPrice ? 'subscription' : 'payment',
                 line_items: [{ price: price.id, quantity: 1 }],
-                success_url: `${frontend}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-                cancel_url: `${frontend}/payment/cancel`,
+                success_url: `${frontend}/payment/success?session_id={CHECKOUT_SESSION_ID}${returnTo ? `&returnTo=${encodeURIComponent(returnTo)}` : ''}`,
+                cancel_url: withReturnTo(`${frontend}/payment/cancel`),
                 customer_email: user.email,
                 metadata: { vendor_id: String(user._id), plan: 'premium' },
             };
@@ -568,6 +582,10 @@ async function handleCheckoutCompleted(event) {
         console.error(`Webhook ${event.id}: vendor ${vendorId} not found, ignoring`);
         return;
     }
+    if (vendor.role !== 'vendor') {
+        console.error(`Webhook ${event.id}: metadata vendor ${vendorId} is not a vendor account (role=${vendor.role}), ignoring`);
+        return;
+    }
 
     if (eventSession.mode === 'subscription') {
         await handleSubscriptionCheckout(event, eventSession, vendor);
@@ -592,6 +610,39 @@ async function handleCheckoutCompleted(event) {
     const expectedCurrency = price?.currency ?? 'usd';
 
     if (retrieved) {
+        // Authoritative retrieved session must be a one-time payment for
+        // THIS vendor. Mismatches are recorded (never silently dropped —
+        // a dropped event leaves the transaction "pending" forever, which
+        // is indistinguishable from a missing webhook) and never activate.
+        const mismatchReason =
+            session.mode !== 'payment'
+                ? `Unexpected checkout mode: ${session.mode}`
+                : session.metadata?.vendor_id && String(session.metadata.vendor_id) !== String(vendor._id)
+                    ? 'Checkout session vendor mismatch'
+                    : null;
+        if (mismatchReason) {
+            console.error(`Webhook ${event.id}: ${mismatchReason} on session ${eventSession.id}`);
+            await recordTransaction(
+                {
+                    vendorId: vendor._id,
+                    plan: 'premium',
+                    amount: expectedAmount / 100,
+                    currency: expectedCurrency,
+                    stripeSessionId: session.id,
+                    stripeSubscriptionId: null,
+                    stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
+                    stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
+                    status: 'pending',
+                    verifiedAt: null,
+                    periodStart: null,
+                    periodEnd: null,
+                    expiresAt: null,
+                    failureReason: mismatchReason,
+                },
+                event.id
+            );
+            return;
+        }
         try {
             const lines = await stripe.checkout.sessions.listLineItems(eventSession.id, { limit: 10 });
             const hasExpectedPrice = lines.data.some(
@@ -599,6 +650,25 @@ async function handleCheckoutCompleted(event) {
             );
             if (!hasExpectedPrice) {
                 console.error(`Webhook ${event.id}: price mismatch on session ${eventSession.id}`);
+                await recordTransaction(
+                    {
+                        vendorId: vendor._id,
+                        plan: 'premium',
+                        amount: expectedAmount / 100,
+                        currency: expectedCurrency,
+                        stripeSessionId: session.id,
+                        stripeSubscriptionId: null,
+                        stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
+                        stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
+                        status: 'pending',
+                        verifiedAt: null,
+                        periodStart: null,
+                        periodEnd: null,
+                        expiresAt: null,
+                        failureReason: 'Checkout price does not match the configured Premium price',
+                    },
+                    event.id
+                );
                 return;
             }
         } catch {

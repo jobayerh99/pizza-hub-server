@@ -3,6 +3,7 @@ import multer from 'multer';
 import { ObjectId } from 'mongodb';
 import { getDb, getMongoClient } from '../db.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
+import { isPremiumActive } from '../lib/stripe.js';
 
 // ---------------------------------------------------------------------------
 // PizzaHub menu APIs (Phase 3)
@@ -27,10 +28,25 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 class MenuError extends Error {
-    constructor(status, message) {
+    constructor(status, message, extra = {}) {
         super(message);
         this.status = status;
+        // Structured fields (e.g. FREE_MENU_LIMIT_REACHED) surfaced by the
+        // router error handler alongside the conventional message.
+        Object.assign(this, extra);
     }
+}
+
+function freeMenuLimitError(currentCount, context) {
+    const message = context === 'approval'
+        ? 'This Vendor has reached the 3-item Free plan limit. The item cannot be activated unless the Vendor upgrades to Premium or an existing active item is removed/deactivated.'
+        : 'You have reached your free menu limit of 3 items. Upgrade to Premium to add more menu items.';
+    return new MenuError(409, message, {
+        code: 'FREE_MENU_LIMIT_REACHED',
+        limit: FREE_ACTIVE_LIMIT,
+        currentCount,
+        upgradeRequired: true,
+    });
 }
 
 const router = Router();
@@ -54,10 +70,9 @@ function toObjectId(value) {
     return ObjectId.isValid(String(value)) ? new ObjectId(String(value)) : value;
 }
 
+// Delegates to the single server-wide rule in lib/stripe.js.
 function isPremiumEligible(vendor) {
-    if (!vendor || vendor.subscriptionPlan !== 'premium') return false;
-    if (!vendor.subscriptionExpiresAt) return true;
-    return new Date(vendor.subscriptionExpiresAt).getTime() > Date.now();
+    return isPremiumActive(vendor);
 }
 
 function serializeVendor(vendor) {
@@ -212,7 +227,7 @@ async function countActive(vendorId, excludeId, session) {
                 isAvailable: true,
                 ...(excludeId ? { _id: { $ne: toObjectId(excludeId) } } : {}),
             },
-            { session }
+            session ? { session } : {}
         );
 }
 
@@ -247,10 +262,7 @@ async function activateWithinLimit(vendorId, excludeItemId, apply) {
             if (!isPremiumEligible(vendor)) {
                 const active = await countActive(vendorId, excludeItemId, session);
                 if (active >= FREE_ACTIVE_LIMIT) {
-                    throw new MenuError(
-                        409,
-                        'Free plan limit reached: this vendor already has 3 active menu items. Deactivate an existing item or upgrade to Premium.'
-                    );
+                    throw freeMenuLimitError(active, 'approval');
                 }
             }
             await apply(session);
@@ -432,11 +444,73 @@ router.get('/menu/:id', requireAuth, async (req, res, next) => {
 
 const vendorOnly = [requireAuth, requireRole('vendor')];
 
+// Pre-upload images WITHOUT creating a menu item. Used only by the Add
+// Menu form when a Free vendor at the limit is about to leave for Stripe
+// Checkout: the returned ImgBB URLs are kept in the form draft
+// (sessionStorage) and submitted as `imageUrls` on return, so already-
+// uploaded images are neither lost nor re-uploaded. Vendor-only; same
+// file validation as menu creation.
+router.post('/vendor/menu-items/images', ...vendorOnly, upload.array('images'), async (req, res, next) => {
+    try {
+        validateFiles(req.files);
+        const urls = await uploadToImgBB(req.files);
+        res.status(201).json({ success: true, data: { urls } });
+    } catch (err) {
+        next(err);
+    }
+});
+
+// Previously uploaded ImgBB URLs submitted with a restored draft after
+// Premium checkout. Only ImgBB-hosted https URLs are accepted (the host
+// our own upload endpoint returns) — arbitrary external URLs are not.
+function parseRestoredImageUrls(body) {
+    const raw = body?.imageUrls;
+    if (raw === undefined || raw === null || raw === '') return null;
+    let parsed;
+    try {
+        parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+        throw new MenuError(400, 'Invalid restored image references.');
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_IMAGES) {
+        throw new MenuError(400, `Restored images must be between 1 and ${MAX_IMAGES} URLs.`);
+    }
+    return parsed.map((value) => {
+        let url;
+        try { url = new URL(String(value)); } catch { throw new MenuError(400, 'Invalid restored image URL.'); }
+        if (url.protocol !== 'https:' || url.hostname !== 'i.ibb.co') {
+            throw new MenuError(400, 'Restored images must be previously uploaded ImgBB images.');
+        }
+        return url.toString();
+    });
+}
+
 router.post('/vendor/menu-items', ...vendorOnly, upload.array('images'), async (req, res, next) => {
     try {
         const fields = validateItemFields(req.body ?? {});
-        validateFiles(req.files);
-        const images = await uploadToImgBB(req.files);
+        // Free-limit gate at SUBMISSION time (before any ImgBB upload):
+        // counts only active/approved+available items — pending drafts do
+        // not consume slots. Concurrent submissions cannot bypass the
+        // active limit because activation (admin approval / reactivation)
+        // remains the transactional gate in activateWithinLimit.
+        const vendorDoc = await getDb()
+            .collection(process.env.AUTH_USER_COLLECTION?.trim() || 'user')
+            .findOne({ _id: toObjectId(req.auth.userId) });
+        if (!vendorDoc) throw new MenuError(404, 'Vendor account not found.');
+        if (!isPremiumEligible(vendorDoc)) {
+            const activeCount = await countActive(req.auth.userId, null, null);
+            if (activeCount >= FREE_ACTIVE_LIMIT) {
+                throw freeMenuLimitError(activeCount, 'creation');
+            }
+        }
+        const restoredUrls = parseRestoredImageUrls(req.body ?? {});
+        let images;
+        if (restoredUrls) {
+            images = restoredUrls;
+        } else {
+            validateFiles(req.files);
+            images = await uploadToImgBB(req.files);
+        }
         const now = new Date();
         const doc = {
             vendorId: toObjectId(req.auth.userId),
@@ -753,7 +827,14 @@ router.use((err, req, res, next) => {
         return res.status(status).json({ success: false, error: message });
     }
     if (err instanceof MenuError) {
-        return res.status(err.status).json({ success: false, error: err.message });
+        return res.status(err.status).json({
+            success: false,
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.limit !== undefined ? { limit: err.limit } : {}),
+            ...(err.currentCount !== undefined ? { currentCount: err.currentCount } : {}),
+            ...(err.upgradeRequired !== undefined ? { upgradeRequired: err.upgradeRequired } : {}),
+        });
     }
     console.error('Menu API error:', err.message);
     return res.status(500).json({ success: false, error: 'Internal server error' });

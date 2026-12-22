@@ -103,8 +103,8 @@ export async function requireAuth(req, res, next) {
         // written back as Free exactly once (subsequent reads see 'free').
         if (
             userDoc.subscriptionPlan === 'premium' &&
-            userDoc.subscriptionExpiresAt &&
-            new Date(userDoc.subscriptionExpiresAt).getTime() <= Date.now()
+            (!userDoc.subscriptionExpiresAt ||
+                new Date(userDoc.subscriptionExpiresAt).getTime() <= Date.now())
         ) {
             userDoc.subscriptionPlan = 'free';
             getDb()
