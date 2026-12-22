@@ -288,6 +288,87 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
     }
 });
 
+// Success-page payment verification (fallback/co-ordination with the
+// webhook). The session is ALWAYS re-retrieved from Stripe with the
+// server secret and verified server-side; the frontend's claim is never
+// trusted. Ownership is bound three ways: the pending transaction we
+// created for this session must belong to the authenticated vendor, the
+// Stripe session metadata vendor_id must match, and activation goes
+// through the same idempotent service as the webhook.
+router.post('/vendor/subscription/verify-checkout-session', ...vendorOnly, async (req, res, next) => {
+    try {
+        const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+        if (!/^cs_[A-Za-z0-9_]{10,120}$/.test(sessionId)) {
+            return res.status(400).json({ success: false, error: 'A valid Checkout Session ID is required.', code: 'INVALID_SESSION_ID', paymentStatus: 'failed' });
+        }
+        const user = await userCollection().findOne({ _id: toObjectId(req.auth.userId) });
+        if (!user) throw new SubError(404, 'Vendor account not found.');
+        await syncExpiredPremium(user);
+
+        const txn = await txns().findOne({ stripeSessionId: sessionId });
+        if (!txn) {
+            return res.status(404).json({ success: false, error: 'Checkout session not found for this account.', code: 'SESSION_NOT_FOUND', paymentStatus: 'failed' });
+        }
+        if (String(txn.vendorId) !== String(user._id)) {
+            console.error(`Verify endpoint: vendor ${String(user._id)} attempted to verify session owned by another vendor`);
+            return res.status(403).json({ success: false, error: 'This checkout session does not belong to your account.', code: 'SESSION_NOT_OWNED', paymentStatus: 'failed' });
+        }
+
+        const payloadFor = async (paymentStatus) => {
+            const fresh = (await userCollection().findOne({ _id: user._id })) ?? user;
+            await syncExpiredPremium(fresh);
+            const latest = await latestTransaction(user._id);
+            return { ...subscriptionPayload(fresh, latest), paymentStatus };
+        };
+
+        // Already activated (webhook won the race): just report status.
+        if (txn.status === 'paid' && isPremiumActive(user)) {
+            return res.json({ success: true, data: await payloadFor('paid') });
+        }
+
+        const stripe = getStripe();
+        let session;
+        try {
+            session = await stripe.checkout.sessions.retrieve(sessionId);
+        } catch {
+            // Transient Stripe/network error: frontend may retry polling.
+            return res.status(502).json({ success: false, error: 'Could not reach Stripe to verify payment yet.', code: 'STRIPE_UNAVAILABLE', paymentStatus: 'pending' });
+        }
+
+        if (session.mode === 'subscription') {
+            await handleSubscriptionCheckout({ id: null, created: session.created }, session, user);
+            const data = await payloadFor(isPremiumActive(user) ? 'paid' : 'pending');
+            return res.json({ success: true, data });
+        }
+
+        const verification = await verifyOneTimeCheckoutSession(session, user, { checkLineItems: true });
+        if (!verification.ok) {
+            await recordUnverifiedSession(session, user, verification, null);
+            if (verification.reason === 'unpaid') {
+                return res.json({ success: true, data: await payloadFor('pending') });
+            }
+            const statusCode = verification.reason === 'vendorMismatch' ? 403 : 409;
+            return res.status(statusCode).json({
+                success: false,
+                error: verification.failureReason,
+                code: 'PAYMENT_NOT_VERIFIED',
+                paymentStatus: 'failed',
+            });
+        }
+
+        await activatePremiumForOneTimePayment({
+            session,
+            vendor: user,
+            verification,
+            verifiedAt: new Date(),
+            eventId: null,
+        });
+        return res.json({ success: true, data: await payloadFor('paid') });
+    } catch (err) {
+        next(err);
+    }
+});
+
 router.patch('/vendor/subscription/cancel', ...vendorOnly, async (req, res, next) => {
     try {
         const user = await userCollection().findOne({ _id: toObjectId(req.auth.userId) });
@@ -569,6 +650,177 @@ async function handleInvoiceEvent(event, paid) {
     if (sub) await syncRecurringSubscription(vendor, sub);
 }
 
+// ---------------------------------------------------------------------------
+// Shared one-time payment verification + activation. Used by BOTH the
+// Stripe webhook (primary) and the authenticated success-page verify
+// endpoint (fallback when the webhook is delayed/racing the redirect).
+// Both paths must produce exactly one entitlement: activation claims the
+// transaction atomically (pending -> paid) before updating the user, and
+// a retry that finds the transaction already paid only re-applies the
+// same user fields (self-heals a partial failure) without extending expiry.
+// ---------------------------------------------------------------------------
+
+function sessionCustomerId(session) {
+    return typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null;
+}
+function sessionPaymentIntentId(session) {
+    return typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id ?? null;
+}
+
+async function verifyOneTimeCheckoutSession(session, vendor, { checkLineItems }) {
+    const price = await getConfiguredPrice().catch(() => null);
+    const expectedAmount = price?.unit_amount ?? 2000;
+    const expectedCurrency = price?.currency ?? 'usd';
+    const fail = (reason, failureReason) => ({ ok: false, reason, failureReason, price, expectedAmount, expectedCurrency });
+
+    if (session.mode !== 'payment') {
+        return fail('modeMismatch', `Unexpected checkout mode: ${session.mode}`);
+    }
+    if (session.metadata?.vendor_id && String(session.metadata.vendor_id) !== String(vendor._id)) {
+        return fail('vendorMismatch', 'Checkout session vendor mismatch');
+    }
+    if (checkLineItems) {
+        try {
+            const lines = await getStripe().checkout.sessions.listLineItems(session.id, { limit: 10 });
+            const hasExpectedPrice = lines.data.some(
+                (li) => li.price?.id === getPremiumPriceId() && (li.quantity ?? 1) === 1
+            );
+            if (!hasExpectedPrice) {
+                return fail('priceMismatch', 'Checkout price does not match the configured Premium price');
+            }
+        } catch {
+            // fall through to amount checks below
+        }
+    }
+    if (session.payment_status !== 'paid') {
+        return fail('unpaid', 'Payment not completed');
+    }
+    if (session.amount_total !== expectedAmount || session.currency !== expectedCurrency) {
+        return fail('amountMismatch', 'Amount verification pending');
+    }
+    return { ok: true, price, expectedAmount, expectedCurrency };
+}
+
+async function recordUnverifiedSession(session, vendor, verification, eventId) {
+    await recordTransaction(
+        {
+            vendorId: vendor._id,
+            plan: 'premium',
+            amount: verification.expectedAmount / 100,
+            currency: verification.expectedCurrency,
+            stripeSessionId: session.id,
+            stripeSubscriptionId: null,
+            stripePaymentIntentId: sessionPaymentIntentId(session),
+            stripeCustomerId: sessionCustomerId(session),
+            status: 'pending',
+            verifiedAt: null,
+            periodStart: null,
+            periodEnd: null,
+            expiresAt: null,
+            failureReason: verification.failureReason,
+        },
+        eventId
+    );
+}
+
+async function activatePremiumForOneTimePayment({ session, vendor, verification, verifiedAt, eventId }) {
+    const { expectedAmount, expectedCurrency } = verification;
+    const customerId = sessionCustomerId(session);
+    const paidFields = {
+        vendorId: vendor._id,
+        plan: 'premium',
+        amount: expectedAmount / 100,
+        currency: expectedCurrency,
+        stripeSessionId: session.id,
+        stripeSubscriptionId: null,
+        stripePaymentIntentId: sessionPaymentIntentId(session),
+        stripeCustomerId: customerId,
+        status: 'paid',
+        verifiedAt,
+        periodStart: verifiedAt,
+    };
+
+    // Re-read current state: a webhook retry or a racing success-page
+    // verify may already have completed activation (or half of it).
+    const currentVendor = (await userCollection().findOne({ _id: vendor._id })) ?? vendor;
+    let existingTxn = await txns().findOne({ stripeSessionId: session.id });
+
+    if (existingTxn?.status === 'paid' && existingTxn.expiresAt) {
+        // Already claimed: re-apply the same entitlement (self-heal a
+        // partial failure where the user update previously failed) and
+        // return the ORIGINAL expiry — never extend it again.
+        await userCollection().updateOne(
+            { _id: currentVendor._id },
+            {
+                $set: {
+                    subscriptionPlan: 'premium',
+                    subscriptionExpiresAt: existingTxn.expiresAt,
+                    premiumCancelledAt: null,
+                    stripeCustomerId: customerId ?? currentVendor.stripeCustomerId ?? null,
+                },
+                $unset: { checkoutReservation: '' },
+            }
+        );
+        return { expiresAt: existingTxn.expiresAt, alreadyPaid: true };
+    }
+
+    // A different paid session while Premium is already active: keep the
+    // original expiry, flag the financial record for admin review.
+    const alreadyActiveOtherSession =
+        isPremiumActive(currentVendor) &&
+        currentVendor.subscriptionExpiresAt &&
+        new Date(currentVendor.subscriptionExpiresAt).getTime() > verifiedAt.getTime();
+    const expiresAt = alreadyActiveOtherSession
+        ? new Date(currentVendor.subscriptionExpiresAt)
+        : premiumExpiresAt(verifiedAt);
+
+    const claimedFields = {
+        ...paidFields,
+        periodEnd: expiresAt,
+        expiresAt,
+        failureReason: null,
+        ...(alreadyActiveOtherSession
+            ? { requiresReview: true, reviewReason: 'Duplicate paid checkout while Premium already active' }
+            : {}),
+        ...(eventId ? { stripeEventId: eventId } : {}),
+    };
+
+    if (existingTxn) {
+        // Atomic claim: only the caller whose update matches a not-yet-paid
+        // transaction proceeds to update the user. The loser re-reads the
+        // paid transaction and returns its expiry.
+        const claim = await txns().updateOne(
+            { _id: existingTxn._id, status: { $ne: 'paid' } },
+            { $set: claimedFields }
+        );
+        if (claim.matchedCount === 0) {
+            const raced = await txns().findOne({ stripeSessionId: session.id });
+            if (raced?.status === 'paid' && raced.expiresAt) {
+                return { expiresAt: raced.expiresAt, alreadyPaid: true };
+            }
+            throw new Error('Concurrent payment activation conflict; retry will reconcile.');
+        }
+    } else {
+        await recordTransaction(claimedFields, eventId);
+    }
+
+    await userCollection().updateOne(
+        { _id: currentVendor._id },
+        {
+            $set: {
+                subscriptionPlan: 'premium',
+                subscriptionExpiresAt: expiresAt,
+                premiumCancelledAt: null,
+                stripeCustomerId: customerId,
+            },
+            $unset: { checkoutReservation: '' },
+        }
+    );
+    return { expiresAt, alreadyPaid: false };
+}
+
 async function handleCheckoutCompleted(event) {
     const stripe = getStripe();
     const eventSession = event.data.object;
@@ -605,155 +857,19 @@ async function handleCheckoutCompleted(event) {
         session = eventSession;
     }
 
-    const price = await getConfiguredPrice().catch(() => null);
-    const expectedAmount = price?.unit_amount ?? 2000;
-    const expectedCurrency = price?.currency ?? 'usd';
-
-    if (retrieved) {
-        // Authoritative retrieved session must be a one-time payment for
-        // THIS vendor. Mismatches are recorded (never silently dropped —
-        // a dropped event leaves the transaction "pending" forever, which
-        // is indistinguishable from a missing webhook) and never activate.
-        const mismatchReason =
-            session.mode !== 'payment'
-                ? `Unexpected checkout mode: ${session.mode}`
-                : session.metadata?.vendor_id && String(session.metadata.vendor_id) !== String(vendor._id)
-                    ? 'Checkout session vendor mismatch'
-                    : null;
-        if (mismatchReason) {
-            console.error(`Webhook ${event.id}: ${mismatchReason} on session ${eventSession.id}`);
-            await recordTransaction(
-                {
-                    vendorId: vendor._id,
-                    plan: 'premium',
-                    amount: expectedAmount / 100,
-                    currency: expectedCurrency,
-                    stripeSessionId: session.id,
-                    stripeSubscriptionId: null,
-                    stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
-                    stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
-                    status: 'pending',
-                    verifiedAt: null,
-                    periodStart: null,
-                    periodEnd: null,
-                    expiresAt: null,
-                    failureReason: mismatchReason,
-                },
-                event.id
-            );
-            return;
-        }
-        try {
-            const lines = await stripe.checkout.sessions.listLineItems(eventSession.id, { limit: 10 });
-            const hasExpectedPrice = lines.data.some(
-                (li) => li.price?.id === getPremiumPriceId() && (li.quantity ?? 1) === 1
-            );
-            if (!hasExpectedPrice) {
-                console.error(`Webhook ${event.id}: price mismatch on session ${eventSession.id}`);
-                await recordTransaction(
-                    {
-                        vendorId: vendor._id,
-                        plan: 'premium',
-                        amount: expectedAmount / 100,
-                        currency: expectedCurrency,
-                        stripeSessionId: session.id,
-                        stripeSubscriptionId: null,
-                        stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
-                        stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
-                        status: 'pending',
-                        verifiedAt: null,
-                        periodStart: null,
-                        periodEnd: null,
-                        expiresAt: null,
-                        failureReason: 'Checkout price does not match the configured Premium price',
-                    },
-                    event.id
-                );
-                return;
-            }
-        } catch {
-            // fall through to amount checks below
-        }
-    }
-
-    const paymentIntentId =
-        typeof session.payment_intent === 'string'
-            ? session.payment_intent
-            : session.payment_intent?.id ?? null;
-    const verifiedAt = new Date((event.created ?? Date.now() / 1000) * 1000);
-    // Duplicate paid session while Premium is already active: preserve the
-    // financial record and flag it for admin review instead of extending
-    // the entitlement a second time.
-    const alreadyActive =
-        isPremiumActive(vendor) &&
-        vendor.subscriptionExpiresAt &&
-        new Date(vendor.subscriptionExpiresAt).getTime() > verifiedAt.getTime();
-    const expiresAt = alreadyActive
-        ? new Date(vendor.subscriptionExpiresAt)
-        : premiumExpiresAt(verifiedAt);
-
-    if (session.payment_status !== 'paid' || session.amount_total !== expectedAmount || session.currency !== expectedCurrency) {
-        await recordTransaction(
-            {
-                vendorId: vendor._id,
-                plan: 'premium',
-                amount: expectedAmount / 100,
-                currency: expectedCurrency,
-                stripeSessionId: session.id,
-                stripeSubscriptionId: null,
-                stripePaymentIntentId: paymentIntentId,
-                stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
-                stripeInvoiceId: null,
-                status: 'pending',
-                verifiedAt: null,
-                periodStart: null,
-                periodEnd: null,
-                expiresAt: null,
-                failureReason: session.payment_status !== 'paid' ? 'Payment not completed' : 'Amount verification pending',
-            },
-            event.id
-        );
+    const verification = await verifyOneTimeCheckoutSession(session, vendor, { checkLineItems: retrieved });
+    if (!verification.ok) {
+        console.error(`Webhook ${event.id}: ${verification.failureReason} on session ${eventSession.id}`);
+        await recordUnverifiedSession(session, vendor, verification, event.id);
         return;
     }
-
-    const txn = await recordTransaction(
-        {
-            vendorId: vendor._id,
-            plan: 'premium',
-            amount: expectedAmount / 100,
-            currency: expectedCurrency,
-            stripeSessionId: session.id,
-            stripeSubscriptionId: null,
-            stripePaymentIntentId: paymentIntentId,
-            stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
-            stripeInvoiceId: null,
-            status: 'paid',
-            verifiedAt,
-            periodStart: verifiedAt,
-            periodEnd: expiresAt,
-            expiresAt,
-            failureReason: null,
-            ...(alreadyActive
-                ? { requiresReview: true, reviewReason: 'Duplicate paid checkout while Premium already active' }
-                : {}),
-        },
-        event.id
-    );
-    void txn;
-
-    await userCollection().updateOne(
-        { _id: vendor._id },
-        {
-            $set: {
-                // On duplicate payment keep the ORIGINAL expiry untouched.
-                subscriptionPlan: 'premium',
-                subscriptionExpiresAt: expiresAt,
-                premiumCancelledAt: null,
-                stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
-            },
-            $unset: { checkoutReservation: '' },
-        }
-    );
+    await activatePremiumForOneTimePayment({
+        session,
+        vendor,
+        verification,
+        verifiedAt: new Date((event.created ?? Date.now() / 1000) * 1000),
+        eventId: event.id,
+    });
 }
 
 async function handleCheckoutExpired(event) {
