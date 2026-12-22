@@ -11,7 +11,11 @@ import { uploadToImgBB, validateFiles } from './menu.js';
 // verified JWT subject + MongoDB document.
 
 const router = Router();
-const PROTECTED_FIELDS = ['role', 'subscriptionPlan', 'subscriptionExpiresAt', 'isBlocked', 'email', 'emailVerified'];
+const PROTECTED_FIELDS = [
+    'role', 'subscriptionPlan', 'subscriptionExpiresAt', 'isBlocked', 'email', 'emailVerified',
+    'stripeCustomerId', 'stripeSubscriptionId', 'stripeSubscriptionStatus',
+    'premiumCancelledAt', 'premiumExpiredAt', 'checkoutReservation', 'id', '_id',
+];
 
 const upload = multer({
     storage: multer.memoryStorage(),
@@ -33,7 +37,9 @@ function safeProfile(doc) {
     };
 }
 
-router.get('/profile', requireAuth, async (req, res, next) => {
+// Canonical routes are /profile*; /users/me/profile* are aliases so both
+// the existing client and the Phase 6 suggested paths work.
+router.get(['/profile', '/users/me/profile'], requireAuth, async (req, res, next) => {
     try {
         const doc = await getDb()
             .collection(process.env.AUTH_USER_COLLECTION?.trim() || 'user')
@@ -45,7 +51,7 @@ router.get('/profile', requireAuth, async (req, res, next) => {
     }
 });
 
-router.patch('/profile', requireAuth, async (req, res, next) => {
+router.patch(['/profile', '/users/me/profile'], requireAuth, async (req, res, next) => {
     try {
         const body = req.body ?? {};
         for (const field of PROTECTED_FIELDS) {
@@ -101,7 +107,7 @@ router.patch('/profile', requireAuth, async (req, res, next) => {
     }
 });
 
-router.post('/profile/image', requireAuth, upload.single('image'), async (req, res, next) => {
+router.post(['/profile/image', '/users/me/profile/image'], requireAuth, upload.single('image'), async (req, res, next) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, error: 'An image file is required.' });

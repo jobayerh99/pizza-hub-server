@@ -124,6 +124,12 @@ async function serializeOrders(orders) {
             updatedAt: order.updatedAt ?? null,
             cancelledAt: order.cancelledAt ?? null,
             decidedAt: order.decidedAt ?? null,
+            // Stored history for orders created after Phase 6. Legacy
+            // orders without it get a timeline DERIVED only from their
+            // existing timestamps (nothing invented); the source is
+            // flagged so the UI can say historical detail is limited.
+            statusHistory: effectiveStatusHistory(order),
+            statusHistorySource: Array.isArray(order.statusHistory) && order.statusHistory.length ? 'stored' : 'derived',
             item: item
                 ? {
                       id: String(item._id),
@@ -146,6 +152,42 @@ async function serializeOrders(orders) {
             customer: customerDoc ? safeUser(customerDoc, { includeEmail: true }) : null,
         };
     });
+}
+
+function effectiveStatusHistory(order) {
+    const stored = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+    const events = stored.map((e) => ({
+        status: e.status,
+        changedAt: e.changedAt ?? null,
+        changedBy: e.changedBy ? String(e.changedBy) : null,
+        actorRole: e.actorRole ?? null,
+    }));
+    // A legacy order that received its first stored event from a Phase 6
+    // transition has no stored "pending" event; prepend the one derived
+    // from its real createdAt so the timeline stays complete and honest.
+    if (events.length && events[0].status !== 'pending' && order.createdAt) {
+        events.unshift({
+            status: 'pending',
+            changedAt: order.createdAt,
+            changedBy: order.customerId ? String(order.customerId) : null,
+            actorRole: 'customer',
+        });
+    }
+    return events.length ? events : deriveLegacyHistory(order);
+}
+
+function deriveLegacyHistory(order) {
+    const events = [];
+    if (order.createdAt) {
+        events.push({ status: 'pending', changedAt: order.createdAt, changedBy: order.customerId ? String(order.customerId) : null, actorRole: 'customer' });
+    }
+    if ((order.status === 'accepted' || order.status === 'rejected') && order.decidedAt) {
+        events.push({ status: order.status, changedAt: order.decidedAt, changedBy: order.vendorId ? String(order.vendorId) : null, actorRole: 'vendor' });
+    }
+    if (order.status === 'cancelled' && order.cancelledAt) {
+        events.push({ status: 'cancelled', changedAt: order.cancelledAt, changedBy: order.customerId ? String(order.customerId) : null, actorRole: 'customer' });
+    }
+    return events;
 }
 
 async function listOrders(filter, query) {
@@ -207,6 +249,9 @@ router.post('/orders', ...customerOnly, async (req, res, next) => {
             deliveryAddress: address,
             message: msg,
             status: 'pending',
+            statusHistory: [
+                { status: 'pending', changedAt: now, changedBy: toObjectId(req.auth.userId), actorRole: 'customer' },
+            ],
             activeDuplicateKey,
             // Immutable snapshots keep order history readable even if the
             // menu item or vendor profile later changes/disappears.
@@ -282,7 +327,11 @@ router.patch('/orders/:id/cancel', ...customerOnly, async (req, res, next) => {
                 customerId: toObjectId(req.auth.userId),
                 status: 'pending',
             },
-            { $set: { status: 'cancelled', cancelledAt: now, updatedAt: now }, $unset: { activeDuplicateKey: '' } }
+            {
+                $set: { status: 'cancelled', cancelledAt: now, updatedAt: now },
+                $unset: { activeDuplicateKey: '' },
+                $push: { statusHistory: { status: 'cancelled', changedAt: now, changedBy: toObjectId(req.auth.userId), actorRole: 'customer' } },
+            }
         );
         if (result.matchedCount === 0) {
             const existing = await collection.findOne({
@@ -363,6 +412,7 @@ async function vendorDecision(req, res, next, targetStatus) {
         const now = new Date();
         const update = {
             $set: { status: targetStatus, decidedAt: now, updatedAt: now },
+            $push: { statusHistory: { status: targetStatus, changedAt: now, changedBy: toObjectId(req.auth.userId), actorRole: 'vendor' } },
         };
         if (targetStatus === 'rejected') {
             // Releasing the duplicate key lets the customer reorder.
