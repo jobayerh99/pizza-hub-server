@@ -404,10 +404,14 @@ router.get('/vendor/dashboard/stats', ...vendorOnly, async (req, res, next) => {
         const vendorId = toObjectId(req.auth.userId);
         const items = getDb().collection('menuItems');
         const orders = getDb().collection('orders');
-        const [totalMenuItems, activeMenuItems, totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders] =
+        const [totalMenuItems, activeMenuItems, menuPending, menuApproved, menuRejected, menuInactive, totalOrders, pendingOrders, acceptedOrders, rejectedOrders, cancelledOrders] =
             await Promise.all([
                 items.countDocuments({ vendorId }),
                 items.countDocuments({ vendorId, status: 'approved', isAvailable: true }),
+                items.countDocuments({ vendorId, status: 'pending' }),
+                items.countDocuments({ vendorId, status: 'approved' }),
+                items.countDocuments({ vendorId, status: 'rejected' }),
+                items.countDocuments({ vendorId, status: 'inactive' }),
                 orders.countDocuments({ vendorId }),
                 orders.countDocuments({ vendorId, status: 'pending' }),
                 orders.countDocuments({ vendorId, status: 'accepted' }),
@@ -419,6 +423,7 @@ router.get('/vendor/dashboard/stats', ...vendorOnly, async (req, res, next) => {
             data: {
                 totalMenuItems,
                 activeMenuItems,
+                menuByStatus: { pending: menuPending, approved: menuApproved, rejected: menuRejected, inactive: menuInactive },
                 pendingOrders,
                 acceptedOrders,
                 rejectedOrders,

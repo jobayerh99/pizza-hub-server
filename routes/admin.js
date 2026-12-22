@@ -67,9 +67,25 @@ router.get('/admin/dashboard/stats', ...adminOnly, async (req, res, next) => {
                 items.countDocuments({ status: 'pending' }),
                 transactions.countDocuments({}),
             ]);
+        const [menuApproved, menuRejected, menuInactive, txnPaid, txnPending, txnFailed, txnExpired, txnRefunded] =
+            await Promise.all([
+                items.countDocuments({ status: 'approved' }),
+                items.countDocuments({ status: 'rejected' }),
+                items.countDocuments({ status: 'inactive' }),
+                transactions.countDocuments({ status: 'paid' }),
+                transactions.countDocuments({ status: 'pending' }),
+                transactions.countDocuments({ status: 'failed' }),
+                transactions.countDocuments({ status: 'expired' }),
+                transactions.countDocuments({ status: { $in: ['refunded', 'partially_refunded'] } }),
+            ]);
         res.json({
             success: true,
-            data: { totalUsers, totalVendors, totalCustomers, totalAdmins, totalMenuItems, pendingMenuItems, totalTransactions },
+            data: {
+                totalUsers, totalVendors, totalCustomers, totalAdmins, totalMenuItems, pendingMenuItems, totalTransactions,
+                usersByRole: { customer: totalCustomers, vendor: totalVendors, admin: totalAdmins },
+                menuByStatus: { pending: pendingMenuItems, approved: menuApproved, rejected: menuRejected, inactive: menuInactive },
+                transactionsByStatus: { paid: txnPaid, pending: txnPending, failed: txnFailed, expired: txnExpired, refunded: txnRefunded },
+            },
         });
     } catch (err) {
         next(err);
@@ -163,7 +179,7 @@ function serializeTxn(t, vendor) {
         currency: t.currency,
         status: t.status,
         stripeSessionId: t.stripeSessionId ?? null,
-        stripeSubscriptionId: null,
+        stripeSubscriptionId: t.stripeSubscriptionId ?? null,
         stripePaymentIntentId: t.stripePaymentIntentId ?? null,
         stripeCustomerId: t.stripeCustomerId ?? null,
         stripeInvoiceId: t.stripeInvoiceId ?? null,

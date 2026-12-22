@@ -30,8 +30,11 @@ export async function ensureTransactionIndexes() {
     await Promise.all([
         txns().createIndex({ vendorId: 1, createdAt: -1 }),
         txns().createIndex({ status: 1, createdAt: -1 }),
+        txns().createIndex({ vendorId: 1, status: 1, createdAt: -1 }),
         txns().createIndex({ stripeSessionId: 1 }, { unique: true, sparse: true }),
         txns().createIndex({ stripeEventId: 1 }, { unique: true, sparse: true }),
+        txns().createIndex({ stripeInvoiceId: 1 }, { unique: true, sparse: true }),
+        txns().createIndex({ stripeSubscriptionId: 1 }, { sparse: true }),
         txns().createIndex({ stripePaymentIntentId: 1 }, { sparse: true }),
     ]);
 }
@@ -58,7 +61,7 @@ function serializeTxn(t) {
         currency: t.currency,
         status: t.status,
         stripeSessionId: t.stripeSessionId ?? null,
-        stripeSubscriptionId: null,
+        stripeSubscriptionId: t.stripeSubscriptionId ?? null,
         stripePaymentIntentId: t.stripePaymentIntentId ?? null,
         stripeCustomerId: t.stripeCustomerId ?? null,
         stripeInvoiceId: t.stripeInvoiceId ?? null,
@@ -73,7 +76,12 @@ function serializeTxn(t) {
 }
 
 function subscriptionStatus(user, latestTxn) {
-    if (isPremiumActive(user)) return 'active';
+    if (isPremiumActive(user)) {
+        if (user.stripeSubscriptionStatus === 'past_due') return 'past_due';
+        if (user.premiumCancelledAt && user.subscriptionExpiresAt
+            && new Date(user.subscriptionExpiresAt).getTime() > Date.now()) return 'cancelled';
+        return 'active';
+    }
     if (user.premiumCancelledAt && user.subscriptionExpiresAt
         && new Date(user.subscriptionExpiresAt).getTime() > Date.now()) return 'cancelled';
     if (user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt).getTime() <= Date.now()) return 'expired';
@@ -93,6 +101,8 @@ function subscriptionPayload(user, latestTxn) {
         status: subscriptionStatus(user, latestTxn),
         subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
         premiumCancelledAt: user.premiumCancelledAt ?? null,
+        stripeSubscriptionId: user.stripeSubscriptionId ?? null,
+        stripeSubscriptionStatus: user.stripeSubscriptionStatus ?? null,
         latestTransaction: latestTxn ? serializeTxn(latestTxn) : null,
     };
 }
@@ -146,24 +156,85 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
         }
 
         const price = await getConfiguredPrice();
-        // Adapted model guard: ONLY the existing one-time price is used.
-        // A recurring price here would be a configuration mismatch.
-        if (!price.active || price.type !== 'one_time') {
-            console.error(`Premium price ${price.id} is not an active one-time price (type=${price.type}, active=${price.active})`);
+        // Use the ACTUAL configured Price type. The currently configured
+        // Price is a one-time $20 price (verified against Stripe); if the
+        // owner reconfigures STRIPE_PREMIUM_PRICE_ID to a recurring Price,
+        // Checkout automatically uses subscription mode instead. A price
+        // that is inactive or of an unknown type is rejected.
+        if (!price.active || (price.type !== 'one_time' && price.type !== 'recurring')) {
+            console.error(`Premium price ${price.id} is not an active one_time/recurring price (type=${price.type}, active=${price.active})`);
             throw new SubError(500, 'Premium payments are not configured correctly. Please contact support.');
         }
+        const isRecurringPrice = price.type === 'recurring';
 
         const stripe = getStripe();
         const frontend = getFrontendUrl();
-        const session = await stripe.checkout.sessions.create({
-            mode: 'payment',
-            line_items: [{ price: price.id, quantity: 1 }],
-            success_url: `${frontend}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-            cancel_url: `${frontend}/payment/cancel`,
-            customer_email: user.email,
-            metadata: { vendor_id: String(user._id), plan: 'premium_one_year' },
-            payment_intent_data: { metadata: { vendor_id: String(user._id) } },
-        });
+
+        // --- Concurrent-checkout reservation (Phase 6) ---
+        // Claim the vendor's checkout slot atomically in MongoDB. A second
+        // simultaneous request either reuses the still-open Stripe session
+        // or receives 409 — it can never mint a parallel session.
+        const RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
+        const existingReservation = user.checkoutReservation;
+        if (existingReservation?.sessionId && existingReservation?.reservedAt
+            && Date.now() - new Date(existingReservation.reservedAt).getTime() < RESERVATION_TTL_MS) {
+            try {
+                const existing = await stripe.checkout.sessions.retrieve(existingReservation.sessionId);
+                if (existing.status === 'open' && existing.url) {
+                    return res.status(200).json({
+                        success: true,
+                        data: { checkoutUrl: existing.url, sessionId: existing.id, reused: true },
+                    });
+                }
+            } catch {
+                // Session gone/expired: fall through and claim a fresh slot.
+            }
+        }
+        const reservedAt = new Date();
+        const claim = await userCollection().updateOne(
+            {
+                _id: user._id,
+                $or: [
+                    { checkoutReservation: { $exists: false } },
+                    { 'checkoutReservation.reservedAt': { $lt: new Date(Date.now() - RESERVATION_TTL_MS) } },
+                ],
+            },
+            { $set: { checkoutReservation: { reservedAt, sessionId: null } } }
+        );
+        if (claim.matchedCount === 0) {
+            throw new SubError(409, 'A Premium checkout is already in progress for this account. Complete or expire that session before starting another.');
+        }
+
+        let session;
+        try {
+            const checkoutParams = {
+                mode: isRecurringPrice ? 'subscription' : 'payment',
+                line_items: [{ price: price.id, quantity: 1 }],
+                success_url: `${frontend}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+                cancel_url: `${frontend}/payment/cancel`,
+                customer_email: user.email,
+                metadata: { vendor_id: String(user._id), plan: 'premium' },
+            };
+            if (isRecurringPrice) {
+                checkoutParams.subscription_data = { metadata: { vendor_id: String(user._id) } };
+            } else {
+                checkoutParams.payment_intent_data = { metadata: { vendor_id: String(user._id) } };
+            }
+            session = await stripe.checkout.sessions.create(
+                checkoutParams,
+                { idempotencyKey: `premium-checkout-${user._id}-${reservedAt.getTime()}` }
+            );
+        } catch (err) {
+            await userCollection().updateOne(
+                { _id: user._id },
+                { $unset: { checkoutReservation: '' } }
+            );
+            throw err;
+        }
+        await userCollection().updateOne(
+            { _id: user._id },
+            { $set: { 'checkoutReservation.sessionId': session.id } }
+        );
 
         await txns().updateOne(
             { stripeSessionId: session.id },
@@ -174,12 +245,13 @@ router.post('/vendor/subscription/create-checkout-session', ...vendorOnly, async
                     amount: price.unit_amount !== null ? price.unit_amount / 100 : null,
                     currency: price.currency,
                     stripeSessionId: session.id,
-                    stripeSubscriptionId: null,
+                    stripeSubscriptionId: typeof session.subscription === 'string'
+                        ? session.subscription
+                        : session.subscription?.id ?? null,
                     // stripePaymentIntentId / stripeEventId intentionally
                     // OMITTED (not null): sparse unique indexes must not
                     // index pending records that lack them yet.
                     stripeCustomerId: session.customer ?? null,
-                    stripeInvoiceId: null,
                     status: 'pending',
                     verifiedAt: null,
                     periodStart: null,
@@ -211,10 +283,36 @@ router.patch('/vendor/subscription/cancel', ...vendorOnly, async (req, res, next
             throw new SubError(409, 'Premium access is not currently active.');
         }
         const now = new Date();
-        await userCollection().updateOne(
-            { _id: user._id },
-            { $set: { subscriptionPlan: 'free', premiumCancelledAt: now } }
-        );
+        if (user.stripeSubscriptionId) {
+            // Recurring subscription: cancel at period end through Stripe.
+            // Premium stays active until the verified period end; the
+            // subscription.deleted webhook (or expiry sync) returns the
+            // vendor to Free at that point.
+            const stripe = getStripe();
+            let sub;
+            try {
+                sub = await stripe.subscriptions.retrieve(user.stripeSubscriptionId);
+            } catch {
+                throw new SubError(502, 'Could not reach Stripe to cancel the subscription. Please try again.');
+            }
+            const ownsSub =
+                sub.metadata?.vendor_id === String(user._id) ||
+                (user.stripeCustomerId && sub.customer === user.stripeCustomerId);
+            if (!ownsSub) throw new SubError(403, 'This Stripe subscription does not belong to your account.');
+            await stripe.subscriptions.update(sub.id, { cancel_at_period_end: true });
+            await userCollection().updateOne(
+                { _id: user._id },
+                { $set: { premiumCancelledAt: now, stripeSubscriptionStatus: sub.status } }
+            );
+        } else {
+            // One-time paid entitlement: no Stripe Subscription exists to
+            // cancel, so access ends immediately (the underlying payment
+            // record stays "paid"; no automatic refund is issued).
+            await userCollection().updateOne(
+                { _id: user._id },
+                { $set: { subscriptionPlan: 'free', premiumCancelledAt: now } }
+            );
+        }
         // NOTE: the underlying $20 payment/transaction stays "paid".
         // Cancelling access does not refund the payment.
         const fresh = await userCollection().findOne({ _id: user._id });
@@ -227,19 +325,29 @@ router.patch('/vendor/subscription/cancel', ...vendorOnly, async (req, res, next
 
 // -- Stripe webhook (mounted BEFORE express.json() in index.js) -------------
 
-async function recordTransaction(fields, eventId) {
+async function recordTransaction(rawFields, eventId) {
+    // Unique sparse indexes must never see explicit nulls (null is an
+    // indexed value): omit absent unique identifiers entirely.
+    const fields = { ...rawFields };
+    for (const key of ['stripeSessionId', 'stripeInvoiceId']) {
+        if (fields[key] == null) delete fields[key];
+    }
     const bySession = fields.stripeSessionId
         ? await txns().findOne({ stripeSessionId: fields.stripeSessionId })
         : null;
     if (bySession) {
+        const update = { ...fields };
+        if (eventId) update.stripeEventId = eventId;
         await txns().updateOne(
             { _id: bySession._id },
-            { $set: { ...fields, stripeEventId: eventId ?? bySession.stripeEventId ?? null } }
+            { $set: update }
         );
         return txns().findOne({ _id: bySession._id });
     }
     try {
-        const { insertedId } = await txns().insertOne({ createdAt: new Date(), ...fields, stripeEventId: eventId ?? null });
+        const doc = { createdAt: new Date(), ...fields };
+        if (eventId) doc.stripeEventId = eventId;
+        const { insertedId } = await txns().insertOne(doc);
         return txns().findOne({ _id: insertedId });
     } catch (err) {
         if (err.code === 11000) {
@@ -250,6 +358,201 @@ async function recordTransaction(fields, eventId) {
         }
         throw err;
     }
+}
+
+// -- Recurring-subscription lifecycle (used when the configured Price is
+// recurring; inert for the current one-time Price). Authoritative state is
+// always re-retrieved from Stripe; event payloads are only a fallback for
+// signed test events Stripe cannot look up.
+
+function subscriptionPeriod(sub, field) {
+    if (!sub) return null;
+    const sec = sub[field] ?? sub.items?.data?.[0]?.[field];
+    return typeof sec === 'number' ? new Date(sec * 1000) : null;
+}
+
+async function retrieveSubscription(subscriptionId) {
+    if (!subscriptionId) return null;
+    try {
+        return await getStripe().subscriptions.retrieve(subscriptionId);
+    } catch {
+        return null;
+    }
+}
+
+async function findVendorForSubscription(sub, customerId, subscriptionId) {
+    const vendorId = sub?.metadata?.vendor_id;
+    if (vendorId && ObjectId.isValid(String(vendorId))) {
+        const byId = await userCollection().findOne({ _id: toObjectId(vendorId) });
+        if (byId) return byId;
+    }
+    const customer = sub?.customer || customerId;
+    if (customer) {
+        const byCustomer = await userCollection().findOne({ stripeCustomerId: customer });
+        if (byCustomer) return byCustomer;
+        const txn = await txns().findOne({ stripeCustomerId: customer });
+        if (txn) return userCollection().findOne({ _id: txn.vendorId });
+    }
+    if (subscriptionId) {
+        const bySub = await userCollection().findOne({ stripeSubscriptionId: subscriptionId });
+        if (bySub) return bySub;
+        const txn = await txns().findOne({ stripeSubscriptionId: subscriptionId });
+        if (txn) return userCollection().findOne({ _id: txn.vendorId });
+    }
+    return null;
+}
+
+async function syncRecurringSubscription(vendor, sub) {
+    if (!vendor || !sub) return null;
+    const periodEnd = subscriptionPeriod(sub, 'current_period_end');
+    const now = new Date();
+    const eligible = (sub.status === 'active' || sub.status === 'trialing')
+        && (!periodEnd || periodEnd > now);
+    const terminal = ['canceled', 'incomplete_expired', 'unpaid'].includes(sub.status);
+    const cancelledAt = sub.cancel_at_period_end
+        ? (vendor.premiumCancelledAt ?? now)
+        : (sub.canceled_at ? new Date(sub.canceled_at * 1000) : null);
+    const fields = {
+        stripeCustomerId: typeof sub.customer === 'string' ? sub.customer : sub.customer?.id ?? vendor.stripeCustomerId ?? null,
+        stripeSubscriptionId: sub.id,
+        stripeSubscriptionStatus: sub.status,
+    };
+    if (eligible || (!terminal && periodEnd && periodEnd > now)) {
+        // Active/trialing, or past_due/incomplete still inside the paid
+        // period: Premium remains until the verified period end only.
+        await userCollection().updateOne(
+            { _id: vendor._id },
+            {
+                $set: {
+                    ...fields,
+                    subscriptionPlan: 'premium',
+                    subscriptionExpiresAt: periodEnd ?? vendor.subscriptionExpiresAt ?? null,
+                    premiumCancelledAt: cancelledAt,
+                },
+                $unset: { checkoutReservation: '' },
+            }
+        );
+    } else {
+        await userCollection().updateOne(
+            { _id: vendor._id },
+            {
+                $set: {
+                    ...fields,
+                    subscriptionPlan: 'free',
+                    premiumCancelledAt: cancelledAt,
+                    ...(periodEnd ? { subscriptionExpiresAt: periodEnd } : {}),
+                },
+                $unset: { checkoutReservation: '' },
+            }
+        );
+    }
+    return periodEnd;
+}
+
+async function handleSubscriptionCheckout(event, eventSession, vendor) {
+    const stripe = getStripe();
+    let session = eventSession;
+    try {
+        session = await stripe.checkout.sessions.retrieve(eventSession.id);
+    } catch {
+        session = eventSession;
+    }
+    const subscriptionId = typeof session.subscription === 'string'
+        ? session.subscription
+        : session.subscription?.id;
+    let sub = await retrieveSubscription(subscriptionId);
+    if (!sub && typeof session.subscription === 'object' && session.subscription?.id) {
+        sub = session.subscription; // expanded object in a signed test event
+    }
+    const verifiedAt = new Date((event.created ?? Date.now() / 1000) * 1000);
+    const periodEnd = sub ? subscriptionPeriod(sub, 'current_period_end') : null;
+    const eligible = !!sub && (sub.status === 'active' || sub.status === 'trialing');
+    const paid = session.payment_status === 'paid';
+    await recordTransaction(
+        {
+            vendorId: vendor._id,
+            plan: 'premium',
+            amount: typeof session.amount_total === 'number' ? session.amount_total / 100 : null,
+            currency: session.currency ?? 'usd',
+            stripeSessionId: session.id,
+            stripeSubscriptionId: sub?.id ?? subscriptionId ?? null,
+            stripePaymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id ?? null,
+            stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? sub?.customer ?? null,
+            stripeInvoiceId: typeof sub?.latest_invoice === 'string' ? sub.latest_invoice : sub?.latest_invoice?.id ?? null,
+            status: paid && eligible ? 'paid' : 'pending',
+            verifiedAt: paid && eligible ? verifiedAt : null,
+            periodStart: subscriptionPeriod(sub, 'current_period_start'),
+            periodEnd,
+            expiresAt: paid && eligible ? periodEnd : null,
+            failureReason: paid && eligible ? null : 'Subscription payment not yet confirmed active',
+        },
+        event.id
+    );
+    if (sub) await syncRecurringSubscription(vendor, sub);
+}
+
+async function handleSubscriptionEvent(event) {
+    const eventSub = event.data.object;
+    const sub = (await retrieveSubscription(eventSub.id)) ?? eventSub;
+    const vendor = await findVendorForSubscription(sub, sub.customer, sub.id);
+    if (!vendor) {
+        console.error(`Webhook ${event.id}: subscription event without identifiable vendor, ignoring`);
+        return;
+    }
+    await syncRecurringSubscription(vendor, sub);
+}
+
+function invoiceSubscriptionId(invoice) {
+    const raw = invoice.parent?.subscription_details?.subscription ?? invoice.subscription;
+    return typeof raw === 'string' ? raw : raw?.id ?? null;
+}
+
+async function handleInvoiceEvent(event, paid) {
+    const invoice = event.data.object;
+    const subscriptionId = invoiceSubscriptionId(invoice);
+    const sub = (await retrieveSubscription(subscriptionId))
+        ?? (subscriptionId ? { id: subscriptionId, customer: invoice.customer, status: paid ? 'active' : 'past_due' } : null);
+    const vendor = await findVendorForSubscription(sub, invoice.customer, subscriptionId);
+    if (!vendor) {
+        console.error(`Webhook ${event.id}: invoice event without identifiable vendor, ignoring`);
+        return;
+    }
+    const periodEnd = sub ? subscriptionPeriod(sub, 'current_period_end') : null;
+    const verifiedAt = new Date((event.created ?? Date.now() / 1000) * 1000);
+    const fields = {
+        vendorId: vendor._id,
+        plan: 'premium',
+        amount: ((paid ? invoice.amount_paid : invoice.amount_due) ?? 0) / 100,
+        currency: invoice.currency ?? 'usd',
+        stripeSubscriptionId: subscriptionId,
+        stripeCustomerId: typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id ?? null,
+        stripeInvoiceId: invoice.id,
+        status: paid ? 'paid' : 'failed',
+        verifiedAt: paid ? verifiedAt : null,
+        periodStart: sub ? subscriptionPeriod(sub, 'current_period_start') : null,
+        periodEnd,
+        expiresAt: paid ? periodEnd : null,
+        failureReason: paid ? null : invoice.failure_reason ?? 'Recurring invoice payment failed',
+    };
+    let existing = invoice.id ? await txns().findOne({ stripeInvoiceId: invoice.id }) : null;
+    if (!existing && subscriptionId && periodEnd) {
+        existing = await txns().findOne({
+            vendorId: vendor._id,
+            stripeSubscriptionId: subscriptionId,
+            periodEnd,
+        });
+    }
+    if (existing) {
+        if (!(existing.status === 'paid' && !paid)) {
+            await txns().updateOne(
+                { _id: existing._id },
+                { $set: { ...fields, stripeEventId: event.id } }
+            );
+        }
+    } else {
+        await txns().insertOne({ createdAt: new Date(), ...fields, stripeEventId: event.id });
+    }
+    if (sub) await syncRecurringSubscription(vendor, sub);
 }
 
 async function handleCheckoutCompleted(event) {
@@ -263,6 +566,11 @@ async function handleCheckoutCompleted(event) {
     const vendor = await userCollection().findOne({ _id: toObjectId(vendorId) });
     if (!vendor) {
         console.error(`Webhook ${event.id}: vendor ${vendorId} not found, ignoring`);
+        return;
+    }
+
+    if (eventSession.mode === 'subscription') {
+        await handleSubscriptionCheckout(event, eventSession, vendor);
         return;
     }
 
@@ -303,7 +611,16 @@ async function handleCheckoutCompleted(event) {
             ? session.payment_intent
             : session.payment_intent?.id ?? null;
     const verifiedAt = new Date((event.created ?? Date.now() / 1000) * 1000);
-    const expiresAt = premiumExpiresAt(verifiedAt);
+    // Duplicate paid session while Premium is already active: preserve the
+    // financial record and flag it for admin review instead of extending
+    // the entitlement a second time.
+    const alreadyActive =
+        isPremiumActive(vendor) &&
+        vendor.subscriptionExpiresAt &&
+        new Date(vendor.subscriptionExpiresAt).getTime() > verifiedAt.getTime();
+    const expiresAt = alreadyActive
+        ? new Date(vendor.subscriptionExpiresAt)
+        : premiumExpiresAt(verifiedAt);
 
     if (session.payment_status !== 'paid' || session.amount_total !== expectedAmount || session.currency !== expectedCurrency) {
         await recordTransaction(
@@ -346,6 +663,9 @@ async function handleCheckoutCompleted(event) {
             periodEnd: expiresAt,
             expiresAt,
             failureReason: null,
+            ...(alreadyActive
+                ? { requiresReview: true, reviewReason: 'Duplicate paid checkout while Premium already active' }
+                : {}),
         },
         event.id
     );
@@ -355,11 +675,13 @@ async function handleCheckoutCompleted(event) {
         { _id: vendor._id },
         {
             $set: {
+                // On duplicate payment keep the ORIGINAL expiry untouched.
                 subscriptionPlan: 'premium',
                 subscriptionExpiresAt: expiresAt,
                 premiumCancelledAt: null,
                 stripeCustomerId: typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null,
             },
+            $unset: { checkoutReservation: '' },
         }
     );
 }
@@ -472,7 +794,18 @@ export async function stripeWebhookHandler(req, res) {
     try {
         switch (event.type) {
             case 'checkout.session.completed':
+            case 'checkout.session.async_payment_succeeded':
                 await handleCheckoutCompleted(event);
+                break;
+            case 'customer.subscription.updated':
+            case 'customer.subscription.deleted':
+                await handleSubscriptionEvent(event);
+                break;
+            case 'invoice.paid':
+                await handleInvoiceEvent(event, true);
+                break;
+            case 'invoice.payment_failed':
+                await handleInvoiceEvent(event, false);
                 break;
             case 'checkout.session.expired':
                 await handleCheckoutExpired(event);

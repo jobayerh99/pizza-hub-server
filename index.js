@@ -7,6 +7,7 @@ import menuRouter, { ensureMenuIndexes } from './routes/menu.js';
 import orderRouter, { ensureOrderIndexes } from './routes/orders.js';
 import subscriptionRouter, { ensureTransactionIndexes, stripeWebhookHandler } from './routes/subscriptions.js';
 import adminRouter from './routes/admin.js';
+import profileRouter from './routes/profile.js';
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -70,6 +71,7 @@ app.use(orderRouter);
 // Phase 5: vendor Premium subscription APIs + admin dashboard APIs.
 app.use(subscriptionRouter);
 app.use(adminRouter);
+app.use(profileRouter);
 
 // eslint-disable-next-line no-unused-vars -- Express error-handling signature
 app.use((err, req, res, next) => {

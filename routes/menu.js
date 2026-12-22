@@ -296,7 +296,7 @@ function sniffImageType(buffer) {
     return null;
 }
 
-function validateFiles(files) {
+export function validateFiles(files) {
     if (!files?.length) throw new MenuError(400, 'At least one menu image is required.');
     if (files.length > MAX_IMAGES) throw new MenuError(400, `Maximum ${MAX_IMAGES} images per menu item.`);
     for (const file of files) {
@@ -307,7 +307,7 @@ function validateFiles(files) {
     }
 }
 
-async function uploadToImgBB(files) {
+export async function uploadToImgBB(files) {
     const apiKey = process.env.IMGBB_API_KEY?.trim();
     if (!apiKey) throw new MenuError(500, 'Image upload is not configured.');
     const urls = [];
