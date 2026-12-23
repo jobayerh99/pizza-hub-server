@@ -766,6 +766,58 @@ async function countFeatured(session) {
         );
 }
 
+// Admin creation ON BEHALF of a vendor. Deliberately NOT subject to the
+// vendor Free-plan 3-item limit: that restriction applies only when a
+// vendor adds items under their own account (see POST /vendor/menu-items).
+// The target vendor is taken from the validated body and looked up in
+// MongoDB (must exist with role "vendor"); the admin's own plan/counts
+// are never consulted. Items are created already approved, since the
+// creating admin is the approving authority.
+router.post('/admin/menu-items', ...adminOnly, upload.array('images'), async (req, res, next) => {
+    try {
+        await connectToMongoDB();
+        const targetVendorId = req.body?.vendorId;
+        if (!targetVendorId || !ObjectId.isValid(String(targetVendorId))) {
+            throw new MenuError(400, 'A valid vendorId is required.');
+        }
+        const fields = validateItemFields(req.body ?? {});
+        const vendorDoc = await getDb()
+            .collection(process.env.AUTH_USER_COLLECTION?.trim() || 'user')
+            .findOne({ _id: toObjectId(targetVendorId) });
+        if (!vendorDoc || vendorDoc.role !== 'vendor') {
+            throw new MenuError(400, 'Target user is not a vendor account.');
+        }
+        const restoredUrls = parseRestoredImageUrls(req.body ?? {});
+        let images;
+        if (restoredUrls) {
+            images = restoredUrls;
+        } else {
+            validateFiles(req.files);
+            images = await uploadToImgBB(req.files);
+        }
+        const now = new Date();
+        const doc = {
+            vendorId: vendorDoc._id,
+            ...fields,
+            images,
+            status: 'approved',
+            isAvailable: true,
+            isFeatured: false,
+            featuredAt: null,
+            approvedAt: now,
+            approvedBy: req.auth.userId,
+            createdAt: now,
+            updatedAt: now,
+        };
+        const { insertedId } = await getDb().collection('menuItems').insertOne(doc);
+        const created = await getDb().collection('menuItems').findOne({ _id: insertedId });
+        const [serialized] = await attachVendors([created]);
+        res.status(201).json({ success: true, data: { item: serialized } });
+    } catch (err) {
+        next(err);
+    }
+});
+
 router.post('/admin/menu-items/:id/feature', ...adminOnly, async (req, res, next) => {
     try {
         await connectToMongoDB();
