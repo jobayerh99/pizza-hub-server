@@ -13,8 +13,51 @@ import { getDb } from '../db.js';
 
 const VALID_ROLES = new Set(['customer', 'vendor', 'admin']);
 
+// --- Production-safe resolution of JWKS URL / issuer ---------------------
+// Explicit AUTH_JWKS_URL / AUTH_ISSUER win, with two safeguards that fix
+// the classic deployed failure (local .env copied to production):
+//  1. Trailing slashes are normalized (issuer ".../" != JWT "iss" "...").
+//  2. In production, localhost values are IGNORED in favor of values
+//     derived from FRONTEND_URL/CLIENT_URL (the deployed frontend origin
+//     that actually serves /api/auth/jwks). Derivation also applies when
+//     the AUTH_* variables are unset entirely.
+const stripTrailingSlashes = (v) => v?.trim().replace(/\/+$/, '') || '';
+const frontendOrigin = stripTrailingSlashes(
+    (process.env.FRONTEND_URL || process.env.CLIENT_URL || '').split(',')[0]
+) || undefined;
+const isLocalHostValue = (v) => {
+    if (!v) return false;
+    try {
+        const { hostname } = new URL(v);
+        return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+    } catch {
+        return false;
+    }
+};
+const isProduction = process.env.NODE_ENV?.trim() === 'production';
+const ignoreLocalhostInProd = (v) =>
+    isProduction && !!frontendOrigin && !isLocalHostValue(frontendOrigin) && isLocalHostValue(v);
+
+let jwksUrl = stripTrailingSlashes(process.env.AUTH_JWKS_URL) || undefined;
+if (ignoreLocalhostInProd(jwksUrl)) {
+    console.error(`AUTH_JWKS_URL points to localhost in production; deriving from FRONTEND_URL instead`);
+    jwksUrl = undefined;
+}
+if (!jwksUrl && frontendOrigin) {
+    jwksUrl = `${frontendOrigin}/api/auth/jwks`;
+}
+
+let issuer = stripTrailingSlashes(process.env.AUTH_ISSUER) || undefined;
+if (ignoreLocalhostInProd(issuer)) {
+    console.error('AUTH_ISSUER points to localhost in production; deriving from FRONTEND_URL instead');
+    issuer = undefined;
+}
+if (!issuer && frontendOrigin) {
+    issuer = frontendOrigin;
+}
+const audience = process.env.AUTH_AUDIENCE?.trim() || 'pizza-hub-express';
+
 // Created once at module scope so jose can cache/refresh public keys.
-const jwksUrl = process.env.AUTH_JWKS_URL?.trim();
 let jwks = null;
 if (jwksUrl) {
     try {
@@ -23,9 +66,6 @@ if (jwksUrl) {
         console.error('AUTH_JWKS_URL is not a valid URL; JWT verification disabled');
     }
 }
-
-const issuer = process.env.AUTH_ISSUER?.trim() || undefined;
-const audience = process.env.AUTH_AUDIENCE?.trim() || undefined;
 const algorithm = process.env.AUTH_JWT_ALGORITHM?.trim() || 'EdDSA';
 // Better Auth's MongoDB adapter uses singular collection names by default.
 const userCollection = process.env.AUTH_USER_COLLECTION?.trim() || 'user';
@@ -81,8 +121,16 @@ export async function requireAuth(req, res, next) {
                 audience,
                 algorithms: [algorithm],
             }));
-        } catch {
-            // Never leak cryptographic failure details to the client.
+        } catch (err) {
+            // Safe diagnostics: log only the jose/network error class
+            // (signature mismatch, expired, issuer/audience claim,
+            // JWKS fetch failure...) — never the token itself. The
+            // client still receives a generic 401.
+            console.error(
+                'JWT verification failed:',
+                err?.code || err?.name || 'unknown',
+                `(jwks=${jwksUrl ?? 'unset'}, issuer=${issuer ?? 'unset'}, audience=${audience ?? 'unset'})`
+            );
             return unauthorized(res);
         }
 

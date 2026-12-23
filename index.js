@@ -19,7 +19,9 @@ const port = process.env.PORT || 5000;
 // Bearer JWTs (later phase), so cookies/credentials are not enabled.
 const configuredOrigins = [process.env.CLIENT_URL, process.env.FRONTEND_URL]
     .filter(Boolean)
-    .flatMap((value) => value.split(',').map((origin) => origin.trim()).filter(Boolean));
+    .flatMap((value) =>
+        value.split(',').map((origin) => origin.trim().replace(/\/+$/, '')).filter(Boolean)
+    );
 const allowedOrigins = new Set([
     ...configuredOrigins,
     'http://localhost:3000',
