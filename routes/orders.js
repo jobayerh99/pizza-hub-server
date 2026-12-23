@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { ObjectId } from 'mongodb';
-import { getDb } from '../db.js';
+import { connectToMongoDB, getDb } from '../db.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 // ---------------------------------------------------------------------------

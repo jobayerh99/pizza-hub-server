@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { ObjectId } from 'mongodb';
-import { getDb } from '../db.js';
+import { connectToMongoDB, getDb } from '../db.js';
 import { requireAuth } from '../middleware/auth.js';
 import { uploadToImgBB, validateFiles } from './menu.js';
 

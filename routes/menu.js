@@ -348,7 +348,7 @@ export async function uploadToImgBB(files) {
 router.get('/menu/featured', async (req, res, next) => {
     try {
         await connectToMongoDB()
-        const limitRaw = Number.parseInt(req.query.limit ?? '6', 10);
+        const limitRaw = Number.parseInt(req.query.limit ?? '8', 10);
         if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 50) {
             throw new MenuError(400, 'Invalid limit parameter (1-50).');
         }
@@ -523,6 +523,8 @@ router.post('/vendor/menu-items', ...vendorOnly, upload.array('images'), async (
             images,
             status: 'pending',
             isAvailable: true,
+            isFeatured: false,
+            featuredAt: null,
             createdAt: now,
             updatedAt: now,
         };
@@ -692,14 +694,17 @@ router.get('/admin/menu-items', ...adminOnly, async (req, res, next) => {
             filter.vendorId = toObjectId(req.query.vendorId);
         }
         const collection = getDb().collection('menuItems');
-        const [total, docs] = await Promise.all([
+        const [total, docs, featuredCount] = await Promise.all([
             collection.countDocuments(filter),
             collection.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+            countFeatured(),
         ]);
         res.json({
             success: true,
             data: {
                 items: await attachVendors(docs),
+                featuredCount,
+                featuredLimit: FEATURED_LIMIT,
                 pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
             },
         });
@@ -745,6 +750,95 @@ router.post('/admin/menu-items/:id/approve', ...adminOnly, async (req, res, next
         const updated = await collection.findOne({ _id: item._id });
         const [serialized] = await attachVendors([updated]);
         res.json({ success: true, data: { item: serialized } });
+    } catch (err) {
+        next(err);
+    }
+});
+
+// Currently featured = flagged AND publicly visible (approved+available),
+// the same definition the public /menu/featured endpoint uses.
+async function countFeatured(session) {
+    return getDb()
+        .collection('menuItems')
+        .countDocuments(
+            { isFeatured: true, status: 'approved', isAvailable: true },
+            session ? { session } : {}
+        );
+}
+
+router.post('/admin/menu-items/:id/feature', ...adminOnly, async (req, res, next) => {
+    try {
+        await connectToMongoDB();
+        const collection = getDb().collection('menuItems');
+        const item = await collection.findOne({ _id: toObjectId(req.params.id) });
+        if (!item) throw new MenuError(404, 'Menu item not found.');
+        if (item.status !== 'approved') {
+            throw new MenuError(409, 'Only approved items can be featured.');
+        }
+        const now = new Date();
+        const session = getMongoClient().startSession();
+        try {
+            await session.withTransaction(async () => {
+                // Serialize concurrent feature requests on one shared lock
+                // document: simultaneous transactions touching it hit a
+                // write conflict, abort, and retry with a fresh count —
+                // so the cap of 8 cannot be exceeded by racing requests.
+                await getDb()
+                    .collection('featuredLocks')
+                    .updateOne(
+                        { _id: 'featured-cap' },
+                        { $set: { updatedAt: new Date() } },
+                        { upsert: true, session }
+                    );
+                const current = await collection.findOne(
+                    { _id: item._id },
+                    { session }
+                );
+                if (!current || current.status !== 'approved') {
+                    throw new MenuError(409, 'Item is no longer approved and cannot be featured.');
+                }
+                if (current.isFeatured === true) return; // idempotent
+                const count = await countFeatured(session);
+                if (count >= FEATURED_LIMIT) {
+                    throw new MenuError(
+                        409,
+                        `Featured menu limit reached: ${count} of ${FEATURED_LIMIT} featured items are already selected. Remove a featured item first.`,
+                        { code: 'FEATURED_MENU_LIMIT_REACHED', limit: FEATURED_LIMIT, currentCount: count }
+                    );
+                }
+                const result = await collection.updateOne(
+                    { _id: item._id, isFeatured: { $ne: true } },
+                    { $set: { isFeatured: true, featuredAt: now, featuredBy: req.auth.userId, updatedAt: now } },
+                    { session }
+                );
+                if (result.matchedCount === 0) {
+                    throw new MenuError(409, 'Item was concurrently modified; please retry.');
+                }
+            });
+        } finally {
+            await session.endSession();
+        }
+        const [updated] = await attachVendors([await collection.findOne({ _id: item._id })]);
+        const featuredCount = await countFeatured();
+        res.json({ success: true, data: { item: updated, featuredCount, featuredLimit: FEATURED_LIMIT } });
+    } catch (err) {
+        next(err);
+    }
+});
+
+router.post('/admin/menu-items/:id/unfeature', ...adminOnly, async (req, res, next) => {
+    try {
+        await connectToMongoDB();
+        const collection = getDb().collection('menuItems');
+        const now = new Date();
+        const result = await collection.updateOne(
+            { _id: toObjectId(req.params.id) },
+            { $set: { isFeatured: false, featuredAt: null, featuredBy: null, updatedAt: now } }
+        );
+        if (result.matchedCount === 0) throw new MenuError(404, 'Menu item not found.');
+        const [updated] = await attachVendors([await collection.findOne({ _id: toObjectId(req.params.id) })]);
+        const featuredCount = await countFeatured();
+        res.json({ success: true, data: { item: updated, featuredCount, featuredLimit: FEATURED_LIMIT } });
     } catch (err) {
         next(err);
     }
